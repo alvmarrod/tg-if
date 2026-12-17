@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.13.3] - 2026-12-18
+
+### Fixed
+
+- RabbitMQ connections now pass `host`, `port`, `login`, `password` and
+  `virtualhost` as explicit `aio_pika.connect_robust` arguments instead of
+  interpolating them into an AMQP URL. Passwords or vhosts containing characters
+  such as `@`, `:`, `/`, `#`, `?` or `%` are no longer mangled, which previously
+  caused broker login failures (`ProbableAuthenticationError: ACCESS_REFUSED`).
+
 ## [0.13.2] - 2026-09-16
 
 ### Fixed
