@@ -101,28 +101,24 @@ python tools/auth_user.py
 
 ## 🧠 Broker Topology
 
-| Pattern | Direction | Description |
-| ------- | --------- | ----------- |
-| `incoming.events.{bot}.commands.*` | Published | Command events (e.g., /start, /help) |
-| `incoming.events.{bot}.messages.*` | Published | Regular messages (text, media) |
-| `incoming.events.{bot}.edited_messages.*` | Published | Edited messages (text, command, media edits) |
-| `incoming.events.{bot}.callbacks.*` | Published | Inline button callbacks |
-| `incoming.events.{bot}.unhandled` | Published | Events not matching any rule |
-| `outgoing.responses` | Consumed | Responses to send to Telegram |
-| `media-config` | Consumed | Media download policy rules |
-| `subscriber-commands` | Consumed | Bot command registration |
+| Exchange | Type | Direction | Purpose |
+| -------- | ---- | --------- | ------- |
+| `tg-if.events` | topic, durable | Published by tg-if | Incoming events; subscribers bind their own durable queues |
+| `tg-if.responses` | direct, durable | Consumed by tg-if | Subscribers publish responses (`response`), media config (`media-config`) and command registrations (`subscriber-commands`) |
+| `tg-if.dlq` | direct, durable | Internal | Failed messages land in the `dead-letter` queue |
 
-**Direction Legend:**
+Routing keys on `tg-if.events` are the explicit `target` values from the routing rules in `config/bots.json`, not generated from the event. The example config uses the convention `incoming.events.{bot}.{category}.{detail}` (for example `incoming.events.aibot.messages.text`, `incoming.events.aibot.callbacks`, `incoming.events.aibot.unhandled` for a catch-all rule). An event that matches no rule is not published, and an event published while no subscriber queue is bound is discarded by RabbitMQ.
 
-- **Published**: tg-if publishes to this exchange (subscribers consume)
-- **Consumed**: tg-if consumes from this exchange (subscribers publish)
+- Topology, queue declaration and binding examples: [`doc/rabbitmq_setup.md`](doc/rabbitmq_setup.md)
+- Durability, acks, retries, dead-lettering and behaviour while consumers are down: [`doc/delivery_semantics.md`](doc/delivery_semantics.md)
 
 ## 📊 Message Schemas
 
 See [`doc/subscriber_interface.md`](doc/subscriber_interface.md) for the complete schema reference covering:
 
-- **Incoming events** — what subscribers consume from `tg-if.events`
-- **`outgoing.responses`** — all 8 supported `response_type` values with payload schemas
+- **Incoming events** — all emitted event types (`message`, `command`, `callback_query`, `edited_message`, `message_reaction_updated`, `message_reaction_count_updated`), every envelope field, media payloads and reaction events
+- **`outgoing.responses`** — all 10 supported `response_type` values (`text`, `photo`, `video`, `document`, `audio`, `media_group`, `edit_message_text`, `edit_message_reply_markup`, `answer_callback_query`, `delete_message`), their payload rules and delivery results
+- **Inline buttons and callbacks** — `reply_markup` format for `callback_data`, `url` and `web_app` buttons, plus how to answer a callback and edit the message or its keyboard
 - **`media-config`** — media download policy rules
 - **`subscriber-commands`** — bot command registration protocol
 
@@ -184,6 +180,7 @@ tg-if/
 │
 ├── doc/                       # Design documentation
 │   ├── architecture_overview.md
+│   ├── delivery_semantics.md        # Exchanges, durability, ack, retries, DLQ
 │   ├── media_retrieval.md
 │   ├── monitor_cmds.md
 │   ├── rabbitmq_setup.md
