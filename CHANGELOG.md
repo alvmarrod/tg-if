@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned Python requirement and CI to Python 3.14, matching the production
+  Docker image.
+
 ## [0.13.3] - 2026-12-18
 
 ### Fixed
