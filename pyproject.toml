@@ -3,7 +3,7 @@ name = "tg-if"
 version = "0.13.4"
 description = "Broker aimed to be used between the Telegram API and a queue broker"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.15"
 dependencies = [
     "pydantic>=2.12.5",
     "aio-pika>=9.4.0",

@@ -149,7 +149,7 @@ incoming.events.{bot_name}.{event_type}.{subtype}
 
 ## 🧰 Technology Stack
 
-- **Python 3.14+**: Core language
+- **Python 3.15+**: Core language
 - **PyroTGFork**: MTProto client for Telegram API (Pyrogram fork)
 - **RabbitMQ (AMQP)**: Message broker with topic routing
 - **Pydantic**: Schema validation

@@ -67,7 +67,7 @@ Exchange: tg-if.responses (direct, durable)
 
 ## Conventions
 
-- **Language**: Python 3.14+ (`.python-version` pin; `pyproject.toml` floor `>=3.14`)
+- **Language**: Python 3.15+ (`.python-version` pin; `pyproject.toml` floor `>=3.15`)
 - **Package manager**: `uv` (uv.lock committed)
 - **Schema layer**: Pydantic v2 (`BaseModel`, `Field`, `Config`)
 - **Enums**: `str, Enum` with `use_enum_values = True`
