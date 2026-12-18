@@ -27,6 +27,7 @@ logger = structlog.get_logger()
 
 
 _REQUIRED_HEADERS: set[str] = {"Content-Type"}
+_UPLOAD_CHUNK_SIZE = 64 * 1024
 
 
 def _validate_upload_request(request: web.Request) -> web.Response | None:
@@ -142,7 +143,30 @@ async def handle_upload_post(request: web.Request) -> web.Response:
                 {"error": "unexpected field, expected 'file'"}, status=400
             )
 
-        data = await part.read()
+        total = 0
+        chunks: list[bytes] = []
+        while True:
+            chunk = await part.read_chunk(size=_UPLOAD_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_size:
+                logger.warning(
+                    "upload rejected: file too large",
+                    bot=bot_id,
+                    size=total,
+                    max_size=max_size,
+                )
+                return web.json_response(
+                    {
+                        "error": "file too large",
+                        "size": total,
+                        "max_size": max_size,
+                    },
+                    status=413,
+                )
+            chunks.append(chunk)
+        data = b"".join(chunks)
     except Exception as e:
         logger.error(
             "upload multipart parsing failed",
@@ -152,22 +176,6 @@ async def handle_upload_post(request: web.Request) -> web.Response:
         return web.json_response(
             {"error": "failed to parse multipart form", "details": str(e)},
             status=400,
-        )
-
-    if len(data) > max_size:
-        logger.warning(
-            "upload rejected: file too large",
-            bot=bot_id,
-            size=len(data),
-            max_size=max_size,
-        )
-        return web.json_response(
-            {
-                "error": "file too large",
-                "size": len(data),
-                "max_size": max_size,
-            },
-            status=413,
         )
 
     if len(data) == 0:
