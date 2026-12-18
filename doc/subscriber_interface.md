@@ -1,19 +1,21 @@
 # Subscriber Interface
 
-This doc describes how subscriber services interact with tg-if via RabbitMQ (AMQP).
+This doc is the schema reference for subscriber services that interact with tg-if via RabbitMQ (AMQP): incoming event envelopes, outgoing response envelopes, inline buttons and callbacks. For durability, acknowledgements, retries, dead-lettering and what happens while a consumer is down, see [`delivery_semantics.md`](delivery_semantics.md).
 
 ## Overview
 
-tg-if uses two exchanges:
+Subscribers use two exchanges (tg-if also declares an internal `tg-if.dlq` for failed messages):
 
 | Exchange | Type | Direction |
 |----------|------|-----------|
-| `tg-if.events` | topic | tg-if publishes → subscribers consume |
-| `tg-if.responses` | direct | subscribers publish → tg-if consumes |
+| `tg-if.events` | topic, durable | tg-if publishes → subscribers consume |
+| `tg-if.responses` | direct, durable | subscribers publish → tg-if consumes |
 
-Subscribers **create their own queues** bound to `tg-if.events` with routing key patterns (e.g., `incoming.events.aibot.#`). tg-if never creates subscriber queues.
+Subscribers **create their own queues** and bind them to `tg-if.events` with routing key patterns (e.g., `incoming.events.aibot.#`). tg-if never creates subscriber queues and keeps no event history: an event published while no matching queue is bound is discarded.
 
-On `tg-if.responses`, tg-if declares and consumes from three queues detailed below.
+On `tg-if.responses`, tg-if declares and consumes from three durable queues: `outgoing.responses` (key `response`), `media-config` (key `media-config`) and `subscriber-commands` (key `subscriber-commands`). All subscriber-published messages are persistent JSON bodies.
+
+All examples use `aibot` as the bot and follow the routing key convention from `config/bots.example.json`; see [Routing Keys](#routing-keys).
 
 ---
 
@@ -23,11 +25,44 @@ On `tg-if.responses`, tg-if declares and consumes from three queues detailed bel
 
 **Exchange:** `tg-if.events` (topic, durable)
 
-### Routing Key Pattern
+### Routing Keys
+
+tg-if does **not** derive the routing key from the event. Each routing rule in `config/bots.json` has an explicit `target`; the event is published with that target as routing key. Rules are evaluated top to bottom and the first matching rule wins. If no rule matches, nothing is published (tg-if only logs a warning) unless a catch-all rule with an empty condition `{}` routes it somewhere.
+
+The example configuration uses this convention for targets:
 
 ```text
-incoming.events.{bot_name}.{event_type}.{subtype}
+incoming.events.{bot_name}.{event_type_category}.{detail}
 ```
+
+Examples from `config/bots.example.json`:
+
+| Rule condition | Target |
+|----------------|--------|
+| `event_type: command`, `command_starts_with: /admin` | `incoming.events.aibot.commands.admin` |
+| `event_type: message`, `media_type: photo` | `incoming.events.aibot.messages.image` |
+| `event_type: message`, `has_media: false` | `incoming.events.aibot.messages.text` |
+| `event_type: callback_query` | `incoming.events.aibot.callbacks` |
+| `{}` (catch-all) | `incoming.events.aibot.unhandled` |
+
+`incoming.events.aibot.unhandled` exists only because the example has that catch-all rule; tg-if does not publish to an `unhandled` key automatically. Bind your queue to the actual targets you configured, using RabbitMQ topic wildcards (`*` matches one word, `#` matches zero or more), for example `incoming.events.aibot.#` or `incoming.events.*.messages.#`.
+
+### Event Types
+
+`event_type` identifies the kind of Telegram update. `event_subtype` is `text` for commands, callbacks and reactions, or the Telegram media type (for example `photo`, `video`, `audio`, `document`, `animation`, `voice`, `video_note`, `sticker`) for media messages; it is `text` for plain text messages.
+
+| `event_type` | Produced when | Extra top-level fields |
+|--------------|---------------|------------------------|
+| `message` | A non-command message (text or media) is received | `media_status` on all message events; `file_id`, `file_unique_id`, `media_url` and a populated `payload` when media is present |
+| `command` | A message's text starts with `/` | Same as `message` except commands carry no media fields; `command_args` lists the arguments |
+| `callback_query` | A user presses an inline button that carries `callback_data` | `callback_id`, `callback_data`; `message_id` and `chat_id` identify the message holding the button |
+| `edited_message` | A message, command or media caption is edited | Same shape as the original; content reflects the edited state |
+| `message_reaction_updated` | A user adds, changes or removes a reaction on a message | `reaction_emoji`, `old_reaction_emoji` |
+| `message_reaction_count_updated` | Aggregate reaction counts on a message change | `reactions` (list of `{emoji, count}`) |
+
+`inline_query` exists in the `EventType` enum but tg-if does not emit it.
+
+Command names are parsed by stripping the leading `/` and any `@bot_username` suffix and converting hyphens to underscores: both `/gb-start` and `/gb-start@aibot` produce command `gb_start`. `command_args` is the list of whitespace-separated tokens after the command (`["help"]` for `/start help`). Command parsing also applies to edited messages, which then arrive as `edited_message` with `command_args` and `text` set.
 
 ### Envelope
 
@@ -35,33 +70,58 @@ All events share these top-level fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `event_id` | string | UUID v4 identifying this event |
+| `event_id` | string | Identifier of this envelope: a generated UUID for messages, commands and edits, the callback query ID for `callback_query` events, and a derived `ru_<message_id>_<date>` / `rc_<message_id>_<date>` ID for reactions |
 | `timestamp` | float | Unix timestamp of when the envelope was built |
 | `bot_id` | string | Bot that received the event |
-| `event_type` | string | `"message"`, `"command"`, `"callback_query"`, `"edited_message"` |
-| `event_subtype` | string or null | `"text"`, `"photo"`, `"video"`, `"audio"`, `"document"`, or `null` |
-| `chat_id` | integer | Telegram chat ID |
-| `user_id` | integer | Telegram user ID of the sender |
+| `event_type` | string | `"message"`, `"command"`, `"callback_query"`, `"edited_message"`, `"message_reaction_updated"` or `"message_reaction_count_updated"` (see [Event Types](#event-types)) |
+| `event_subtype` | string or null | `"text"` for text, commands, callbacks and reactions; the Telegram media type (`photo`, `video`, `audio`, `document`, `animation`, `voice`, `video_note`, `sticker`, ...) for media messages |
+| `chat_id` | integer | Telegram chat ID (`0` for reactions if unavailable, otherwise always set) |
+| `user_id` | integer | Telegram user ID of the sender; `0` if the sender is unknown (for example aggregate reaction counts) |
 | `message_id` | integer or null | Telegram message ID (null for callback queries without a message) |
-| `text` | string or null | Full message text (commands and text messages); `null` for callback queries |
+| `text` | string or null | Full message text for text and command events; `null` for callbacks, reactions and media messages without text |
 | `caption` | string or null | Media caption; `null` for non-media messages |
 | `command_args` | array of strings or null | Arguments after the command; `null` for non-command events |
 | `from_user` | object or null | Sender info: `id`, `is_bot`, `first_name`, `last_name`, `username`, `language_code` |
 | `reply_to_message_id` | integer or null | The message ID this event is replying to; `null` if not a reply |
 | `reply_to_message` | object or null | The replied-to message: `message_id`, `from_user` (user dict), `text`, `caption`; `null` if not a reply. Legacy keys `from` and `from_` mirror `from_user` and are deprecated — they will be removed in a future release |
-| `routing_context` | object | Context used for routing decisions (chat_type, command, has_media, media_type, user_role, is_reply, is_forward) |
-| `payload` | object | Raw Telegram data (file metadata for media; `{}` for text/commands) |
+| `routing_context` | object | Context used for routing decisions: `chat_type`, `has_media`, `media_type`, `user_role`, `command`, `is_reply`, `is_forward`, `reaction_emoji`, `old_reaction_emoji`. Only fields relevant to the event are populated; missing values are `false` or `null` |
+| `payload` | object | Media metadata for messages with media (see [Media payload](#media-payload)); `{}` for text, commands, callbacks and reactions |
+
+`from_user` has `id`, `is_bot`, `first_name`, `last_name`, `username` and `language_code`; fields Telegram does not provide are `null`. `reply_to_message` has `message_id`, `from_user`, `text` and `caption`; `from_user` is the supported sender key, while the legacy `from` and `from_` keys mirror it and are deprecated.
 
 Conditional fields:
 
 | Field | Condition |
 |-------|-----------|
-| `file_id` | Present when the event carries a media file |
-| `file_unique_id` | Present when the event carries a media file |
-| `media_status` | Present when the event carries a media file |
-| `media_url` | Present when the event carries a media file |
-| `callback_id` | Present when `event_type` is `"callback_query"` |
-| `callback_data` | Present when `event_type` is `"callback_query"` |
+| `file_id` | Present when the event carries a media file with a Telegram file ID; format is media-specific and session-specific |
+| `file_unique_id` | Present when the event carries a media file; stable content identifier used by the HTTP media endpoint |
+| `media_status` | Present on every `message` and `edited_message` event, including text-only ones. Currently always `"pending"` (reserved; no other value is emitted yet) |
+| `media_url` | Present when `file_unique_id` is set; URL of the media on tg-if's HTTP endpoint (see [`media_retrieval.md`](media_retrieval.md)) |
+| `callback_id` | Present when `event_type` is `"callback_query"` — pass this as `callback_query_id` when answering |
+| `callback_data` | Present when `event_type` is `"callback_query"` — the data string from the pressed inline button |
+| `reaction_emoji` | Present when `event_type` is `"message_reaction_updated"` — the new emoji, or `""` when the last reaction was removed |
+| `old_reaction_emoji` | Present when `event_type` is `"message_reaction_updated"` — previous emoji, or `null` if there was none |
+| `reactions` | Present when `event_type` is `"message_reaction_count_updated"` — list of `{"emoji": ..., "count": ...}` for the message |
+
+Fields set to `null` remain in the envelope; only the conditional fields above are omitted when they do not apply.
+
+### Media payload
+
+For `message` and `edited_message` events carrying media, `payload` is an object extracted from the Pyrogram media object. Keys are included only when Telegram provides a non-null value:
+
+| Key | Type | Description |
+|-----|------|-------------|
+| `file_id` | string | Telegram file ID (also repeated at top level) |
+| `file_unique_id` | string | Stable file identifier (also repeated at top level) |
+| `file_size` | integer | Size in bytes; for photos, the largest available size |
+| `mime_type` | string | MIME type of the file |
+| `width`, `height` | integer | Media dimensions |
+| `duration` | integer | Duration in seconds (audio, video, voice, video note) |
+| `title`, `performer` | string | Audio metadata |
+| `file_name` | string | Original file name (documents and similar) |
+| `emoji` | string | Sticker emoji |
+
+The scanned media attributes are, in order: `photo`, `video`, `audio`, `document`, `animation`, `voice`, `video_note`, `sticker`. `event_subtype` is the Telegram media type. `routing_context.media_type` carries the same value and `routing_context.has_media` is `true`.
 
 Example:
 
@@ -169,15 +229,9 @@ Example (message replying to another message):
 
 ### Edited Message Events
 
-When `event_type` is `"edited_message"`, the envelope carries the same fields as a regular message or command, but reflects the **updated** content after a user edited their message. Edited commands include `command`, `command_args`, and `text`. Edited media (e.g., a photo caption change) includes `file_id`, `file_unique_id`, `media_type`, etc.
+When `event_type` is `"edited_message"`, the envelope carries the same fields as a regular message or command, but reflects the **updated** content after a user edited their message. Edited commands arrive with `event_type: "edited_message"`, `command_args` set and the updated `text`; the routing rule must therefore match `event_type: edited_message` (not `command`). Edited media (for example a changed photo caption) includes `file_id`, `file_unique_id`, `media_status`, `media_url` and the media `payload` when the edited message carries media.
 
-The routing key pattern is:
-
-```text
-incoming.events.{bot_name}.edited_message.{subtype}
-```
-
-Example (edited command):
+The routing key is the `target` of the matched rule, for example `incoming.events.aibot.edited_message.text` by convention. Example (edited command):
 
 ```json
 {
@@ -214,13 +268,17 @@ Example (edited command):
 
 ### Callback Events
 
-When `event_type` is `"callback_query"`, the envelope includes two additional top-level fields for responding:
+When a user presses an inline button carrying `callback_data`, tg-if publishes an event with `event_type: "callback_query"`. The event identifies the user (`user_id`, `from_user`), the chat and message holding the button (`chat_id`, `message_id`), the query (`callback_id`) and the button data (`callback_data`).
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `callback_id` | string | Telegram callback query ID — used as `callback_query_id` in `answer_callback_query` |
-| `callback_data` | string | Data attached to the inline button |
-| `message_id` | integer | Message ID of the button message — used in `edit_message_text` (also present in base envelope as `null` for non-message types) |
+| `callback_id` | string | Telegram callback query ID — pass it as `callback_query_id` in `answer_callback_query` |
+| `callback_data` | string | Data attached to the pressed inline button (decoded to text if Telegram sent bytes) |
+| `message_id` | integer or null | ID of the message containing the button — use it with `chat_id` in `edit_message_text` or `edit_message_reply_markup`; `null` if the button came from an inline-mode result without a message |
+| `chat_id` | integer | Chat containing the button message, or `0` if unavailable |
+| `routing_context` | object | Only `chat_type` is populated; every other routing field is `false` or `null` |
+
+`text`, `caption`, `command_args`, `reply_to_message_id` and `reply_to_message` are `null`, and `payload` is `{}`. Buttons that use `url` or `web_app` do not produce callback events.
 
 ```json
 {
@@ -248,8 +306,90 @@ When `event_type` is `"callback_query"`, the envelope includes two additional to
   "routing_context": {
     "chat_type": "private"
   },
-  "callback_id": "cb_99",
+  "callback_id": "cq_99",
   "callback_data": "option_1",
+  "payload": {}
+}
+```
+
+How to answer and edit the message in response is described in [Callback Query Flow](#callback-query-flow).
+
+### Reaction Events
+
+Reaction events are ordinary envelopes routed by rules like any other event. Both have `event_subtype: "text"`, `text`, `caption` and `command_args` set to `null`, and `payload` set to `{}`.
+
+`message_reaction_updated` fires per user when a reaction is added, changed or removed:
+
+```json
+{
+  "event_id": "ru_42_1706543215",
+  "timestamp": 1706543215.456,
+  "bot_id": "aibot",
+  "event_type": "message_reaction_updated",
+  "event_subtype": "text",
+  "chat_id": 12345,
+  "user_id": 67890,
+  "message_id": 42,
+  "text": null,
+  "caption": null,
+  "command_args": null,
+  "from_user": {
+    "id": 67890,
+    "is_bot": false,
+    "first_name": "John",
+    "last_name": null,
+    "username": "john_doe",
+    "language_code": "en"
+  },
+  "reply_to_message_id": null,
+  "reply_to_message": null,
+  "routing_context": {
+    "chat_type": "supergroup",
+    "has_media": false,
+    "media_type": null,
+    "user_role": null,
+    "command": null,
+    "is_reply": false,
+    "is_forward": false,
+    "reaction_emoji": "👍",
+    "old_reaction_emoji": null
+  },
+  "reaction_emoji": "👍",
+  "old_reaction_emoji": null,
+  "payload": {}
+}
+```
+
+`message_reaction_count_updated` fires when the aggregate counts on a message change. It carries the full `reactions` list (`{"emoji": ..., "count": ...}`) at top level; `routing_context.chat_type` is always `"private"` for this event because Telegram does not include the chat type in the update:
+
+```json
+{
+  "event_id": "rc_42_1706543215",
+  "timestamp": 1706543215.456,
+  "bot_id": "aibot",
+  "event_type": "message_reaction_count_updated",
+  "event_subtype": "text",
+  "chat_id": -1001234567890,
+  "user_id": 0,
+  "message_id": 42,
+  "text": null,
+  "caption": null,
+  "command_args": null,
+  "from_user": null,
+  "reply_to_message_id": null,
+  "reply_to_message": null,
+  "routing_context": {
+    "chat_type": "private",
+    "has_media": false,
+    "media_type": null,
+    "user_role": null,
+    "command": null,
+    "is_reply": false,
+    "is_forward": false
+  },
+  "reactions": [
+    { "emoji": "👍", "count": 3 }
+  ],
   "payload": {}
 }
 ```
@@ -258,9 +398,9 @@ When `event_type` is `"callback_query"`, the envelope includes two additional to
 
 ## 1. `outgoing.responses`
 
-**Purpose:** Subscribers send reply messages to Telegram.
+**Purpose:** Subscribers send Telegram messages, edits, callback answers and deletions.
 
-**Queue:** `outgoing.responses` — durable, bound with routing key `"response"`
+**Route:** publish to exchange `tg-if.responses` with routing key `response`. tg-if consumes from the durable `outgoing.responses` queue. See [`delivery_semantics.md`](delivery_semantics.md) for ack, retry and failure behaviour.
 
 ### Envelope
 
@@ -272,57 +412,121 @@ When `event_type` is `"callback_query"`, the envelope includes two additional to
   "bot_id": "aibot",
   "chat_id": 12345,
   "response_type": "text",
-  "payload": { ... },
+  "payload": { "text": "Hello from tg-if", "reply_to_message_id": 100 },
   "reply_to": "amq.gen-my-reply-queue"
 }
 ```
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `reply_to` | string (optional) | Queue name for delivery result notification. See [Delivery Results](#delivery-results) below. |
+| Field | Type | Required | Description |
+|-------|------|----------|-------------|
+| `response_id` | string | yes | Caller-generated identifier for this response; echoed in the delivery result. Not checked for uniqueness |
+| `correlation_id` | string | yes | Identifier of the originating event (normally the event's `event_id`); echoed in the result |
+| `timestamp` | number or string | no | Defaults to the current time; informational only |
+| `bot_id` | string | yes | Configured bot that performs the action |
+| `chat_id` | integer | yes | Target chat. Always required, even for `answer_callback_query` (where it is not forwarded to Telegram) |
+| `response_type` | string | yes | One of the ten values in [Supported Response Types](#supported-response-types) |
+| `payload` | object | no | Method arguments; defaults to `{}`. See [Payload rules](#payload-rules) |
+| `reply_to` | string | no | Queue name for the delivery result. See [Delivery Results](#delivery-results) |
+
+Unknown top-level fields are ignored. A body that is missing a required field or has the wrong type fails validation; it is retried and then dead-lettered, and no `reply_to` result is sent because the envelope itself could not be parsed.
 
 ### Supported Response Types
 
-`response_type` maps to a PyroTGFork method. `payload` keys become the method's kwargs.
+tg-if maps `response_type` to a method on its Telegram client. There are **ten** supported types: six send operations, two message edits, the callback answer and message deletion.
 
-| `response_type` | Required payload keys | Optional payload keys (common) | Notes |
-|----------------|----------------------|-------------------------------|-------|
-| `text` | `text` | `parse_mode`, `reply_to_message_id`, `reply_markup` | Any PyroTGFork `send_message` kwarg is accepted (e.g. `disable_web_page_preview`, `disable_notification`, `protect_content`) |
-| `photo` | `photo` | `caption`, `parse_mode`, `reply_to_message_id`, `reply_markup` | Any PyroTGFork `send_photo` kwarg is accepted |
-| `video` | `video` | `caption`, `parse_mode`, `reply_to_message_id`, `reply_markup` | Any PyroTGFork `send_video` kwarg is accepted |
-| `document` | `document` | `caption`, `parse_mode`, `reply_to_message_id`, `reply_markup` | Any PyroTGFork `send_document` kwarg is accepted |
-| `audio` | `audio` | `caption`, `parse_mode`, `reply_to_message_id`, `reply_markup` | Any PyroTGFork `send_audio` kwarg is accepted |
-| `media_group` | `media` (list of `{type, media, caption?}`) | `reply_to_message_id` | Any PyroTGFork `send_media_group` kwarg is accepted |
-| `edit_message_text` | `message_id`, `text` | `parse_mode`, `reply_markup` | Edits an existing message; any PyroTGFork `edit_message_text` kwarg is accepted |
-| `edit_message_reply_markup` | `message_id`, `reply_markup` | --- | Edits only the inline keyboard of a message. `chat_id` is forwarded automatically. |
-| `answer_callback_query` | `callback_query_id` | `text`, `show_alert`, `url`, `cache_time` | `chat_id` is **not forwarded**; any PyroTGFork `answer_callback_query` kwarg is accepted |
-| `delete_message` | `message_ids` (int or list[int]) | `revoke` | Calls `delete_messages` on PyroTGFork. `chat_id` is forwarded automatically. |
+| `response_type` | Telegram call | Required payload keys | Optional payload keys | Notes |
+|-----------------|---------------|-----------------------|-----------------------|-------|
+| `text` | `send_message` | `text` | `parse_mode`, `reply_to_message_id`, `reply_markup`, `disable_web_page_preview`, `disable_notification`, `protect_content`, and other PyroTGFork `send_message` kwargs | Basic text message |
+| `photo` | `send_photo` | `photo` | `caption` (default `""`), `parse_mode`, `reply_to_message_id`, `reply_markup`, and other `send_photo` kwargs | `photo` is a file ID, URL or `upl_<hash>` |
+| `video` | `send_video` | `video` | `caption` (default `""`), `parse_mode`, `reply_to_message_id`, `reply_markup`, and other `send_video` kwargs | Same media value forms as `photo` |
+| `document` | `send_document` | `document` | `caption` (default `""`), `parse_mode`, `reply_to_message_id`, `reply_markup`, and other `send_document` kwargs | Same media value forms as `photo` |
+| `audio` | `send_audio` | `audio` | `caption` (default `""`), `parse_mode`, `reply_to_message_id`, `reply_markup`, and other `send_audio` kwargs | Same media value forms as `photo` |
+| `media_group` | `send_media_group` | `media`: list of `{"type": "photo" \| "video", "media": string, "caption"?: string}` | `reply_to_message_id`, plus other `send_media_group` kwargs | Only `type`, `media` and `caption` are read from each item and converted to `InputMediaPhoto`/`InputMediaVideo`; any other item type fails. An empty list sends nothing but is still reported as delivered. `reply_markup` is not supported |
+| `edit_message_text` | `edit_message_text` | `message_id`, `text` | `parse_mode`, `reply_markup`, and other `edit_message_text` kwargs | Edits the text of a message in `chat_id`. Include `reply_markup` to replace the keyboard; omitting it sends no markup with the edit |
+| `edit_message_reply_markup` | `edit_message_reply_markup` | `message_id` | `reply_markup` | Replaces only the inline keyboard. Omit `reply_markup` to remove the keyboard. No other payload keys are accepted |
+| `answer_callback_query` | `answer_callback_query` | `callback_query_id` | `text`, `show_alert` (default `false`), `url`, `cache_time` (default `0`), plus other `answer_callback_query` kwargs | Acknowledges a button press. Use the event's `callback_id` as `callback_query_id`. `chat_id` is required in the envelope but **not forwarded** |
+| `delete_message` | `delete_messages` | `message_ids` (integer or list of integers); `message_id` is accepted as an alias | — | Deletes one or more messages in `chat_id`. No other payload keys (including `revoke`) are accepted |
+
+### Payload rules
+
+- `payload` keys become keyword arguments of the corresponding Telegram client method. `chat_id` is added from the envelope for every type except `answer_callback_query`; do **not** put `chat_id` inside `payload` or the call fails with a duplicate keyword argument and is retried/dead-lettered.
+- `reply_to_message_id` is converted to Telegram reply parameters. It applies to the send methods (`text`, `photo`, `video`, `document`, `audio`, `media_group`).
+- `parse_mode` accepts Pyrogram `ParseMode` values such as `"html"`, `"markdown"` and `"disabled"`. If omitted, Pyrogram's default applies.
+- Media values (`photo`, `video`, `document`, `audio` and each `media_group` item's `media`) may be a Telegram `file_id`, an HTTP(S) URL, an `upl_<hash>` reference from the upload endpoint, or a path that exists on tg-if's own filesystem. See [Media File Upload](#11-media-file-upload).
+- Unknown payload keys are passed through to PyroTGFork. A key the underlying method does not accept raises an error, which is retried and then dead-lettered with no `reply_to` result; validate payloads on the subscriber side and monitor the `dead-letter` queue.
+- An unsupported `response_type` is logged and the message is acked without sending anything or publishing a delivery result.
+
+### Inline Buttons (`reply_markup`)
+
+Buttons are attached with the `reply_markup` payload key on `text`, `photo`, `video`, `document`, `audio`, `edit_message_text` and `edit_message_reply_markup`. Construct the markup as **a JSON array of rows, each row an array of button objects** — not the Bot API `{"inline_keyboard": [...]}` wrapper:
+
+```json
+"reply_markup": [
+  [
+    { "text": "Open site", "url": "https://example.com" },
+    { "text": "Open app", "web_app": { "url": "https://app.example.com" } }
+  ],
+  [
+    { "text": "Option A", "callback_data": "option_a" },
+    { "text": "Option B", "callback_data": "option_b" }
+  ]
+]
+```
+
+Each button object requires `text` and at least one of these keys:
+
+| Key | Type | Result |
+|-----|------|--------|
+| `callback_data` | string | Pressing the button publishes a `callback_query` event carrying this string. Telegram limits it to 1–64 bytes; tg-if does not validate the length |
+| `url` | string | Opens an external URL; no callback event is produced |
+| `web_app` | object | `{"url": "https://..."}` with a non-empty URL; opens a Telegram Web App; no callback event is produced |
+
+If a button contains more than one of these keys, tg-if applies precedence `web_app` > `callback_data` > `url`. Unknown button keys are ignored. A button without any of the three keys fails validation inside the handler, and an empty outer list `[]` also fails; both are retried and dead-lettered. Omit `reply_markup` when no keyboard is wanted.
+
+To remove an existing keyboard, send `edit_message_reply_markup` with only `message_id` and no `reply_markup`. To replace it, include the new array.
 
 ### Callback Query Flow
 
-Inline button interactions involve two responses:
+1. A user presses a button with `callback_data`. tg-if publishes a `callback_query` event containing `callback_id`, `callback_data`, `chat_id` and `message_id` (see [Callback Events](#callback-events)).
+2. Publish `answer_callback_query` using the event's `callback_id` as `callback_query_id`. Telegram requires answers to be quick, so send this first. `text` shows a toast; `show_alert: true` shows a modal alert instead; `url` opens a URL.
+3. Publish `edit_message_text` with `chat_id` and `message_id` from the event to replace the message text and/or callback keyboard.
+4. Alternatively publish `edit_message_reply_markup` with the same `chat_id` and `message_id` to change only the keyboard without touching the text.
 
-1. Subscriber receives a `callback_query` event with `callback_id`, `callback_data`, `message_id`, `chat_id` as top-level fields
-2. Subscriber publishes `answer_callback_query` using `callback_id` as `callback_query_id` to show a toast notification
-3. Subscriber publishes `edit_message_text` using `message_id` and `chat_id` to update the button message
-4. To update only the keyboard (without touching text), use `edit_message_reply_markup` instead
+Both messages below are complete `outgoing.responses` envelopes for the event shown in [Callback Events](#callback-events):
 
 ```json
-[
-  {
-    "response_type": "answer_callback_query",
-    "payload": { "callback_query_id": "cq_99", "text": "Processing...", "show_alert": false }
-  },
-  {
-    "response_type": "edit_message_reply_markup",
-    "chat_id": 12345,
-    "payload": {
-      "message_id": 42,
-      "reply_markup": [[{"text": "Done", "callback_data": "done"}]]
-    }
+{
+  "response_id": "resp-cb-1",
+  "correlation_id": "550e8400-e29b-41d4-a716-446655440001",
+  "bot_id": "aibot",
+  "chat_id": 12345,
+  "response_type": "answer_callback_query",
+  "payload": {
+    "callback_query_id": "cq_99",
+    "text": "Processing...",
+    "show_alert": false
   }
-]
+}
 ```
+
+```json
+{
+  "response_id": "resp-cb-2",
+  "correlation_id": "550e8400-e29b-41d4-a716-446655440001",
+  "bot_id": "aibot",
+  "chat_id": 12345,
+  "response_type": "edit_message_text",
+  "payload": {
+    "message_id": 42,
+    "text": "Done! Choose another option:",
+    "reply_markup": [
+      [{ "text": "Restart", "callback_data": "restart" }]
+    ]
+  }
+}
+```
+
+The callback handler takes no action automatically: the pressed button stays as it is until a subscriber sends an edit or answers the query. Each response is an independent AMQP message with its own `response_id`; tg-if processes them in publish order.
 
 ### Delivery Results
 
@@ -334,9 +538,10 @@ If the request includes `reply_to`, tg-if publishes a delivery status to that qu
 | `correlation_id` | string | Echoes the original `correlation_id` |
 | `bot_id` | string | Echoes the original `bot_id` |
 | `chat_id` | integer | Echoes the original `chat_id` |
+| `message_id` | integer or null | ID of the message returned by Telegram on successful single-message sends; `null` on failure and for operations that return no single message (`media_group`, `answer_callback_query`, `delete_message`) |
 | `status` | string | `"delivered"` or `"failed"` |
-| `error_type` | string (optional) | Telegram error identifier, e.g. `"USER_IS_BLOCKED"`, `"CHAT_WRITE_FORBIDDEN"`, `"PEER_ID_INVALID"`; absent on success |
-| `error_message` | string (optional) | Full error description; absent on success |
+| `error_type` | string or null | Error identifier, e.g. `"USER_IS_BLOCKED"`, `"CHAT_WRITE_FORBIDDEN"`, `"PEER_ID_INVALID"`, or `"UNKNOWN_BOT"`; `null` on success |
+| `error_message` | string or null | Full error description; `null` on success |
 | `timestamp` | string (ISO-8601) | When the result was produced |
 
 ```json
@@ -345,6 +550,7 @@ If the request includes `reply_to`, tg-if publishes a delivery status to that qu
   "correlation_id": "550e8400-e29b-41d4-a716-446655440000",
   "bot_id": "aibot",
   "chat_id": 12345,
+  "message_id": null,
   "status": "failed",
   "error_type": "USER_IS_BLOCKED",
   "error_message": "Telegram says: [400 USER_IS_BLOCKED] ... The user blocked you",
@@ -352,7 +558,7 @@ If the request includes `reply_to`, tg-if publishes a delivery status to that qu
 }
 ```
 
-Terminal delivery errors (`reply_to` or not) are silently dropped if the broker connection is unavailable — tg-if logs a warning but does not retry.
+A result is sent for successful deliveries, terminal Telegram errors and unknown `bot_id`. No result is sent for unknown `response_type`, invalid JSON, envelope validation failures, or errors that exhausted their retries (those go to the dead-letter queue). Results are best-effort: if the broker connection is unavailable or the `reply_to` queue does not exist, the result is dropped and not retried (tg-if logs a warning when the broker connection is unavailable). See [`delivery_semantics.md`](delivery_semantics.md#outcomes) for the complete outcome table.
 
 ---
 
@@ -378,8 +584,9 @@ Non-`upl_` values pass through unchanged — mixed usage is supported (e.g. `doc
 
 > **Raw filesystem paths are not shared.** A media value like `/mnt/ram/clip.mp4`
 > is resolved against tg-if's own filesystem. If the file does not exist on
-> tg-if, the response fails with an error explaining the upload contract —
-> the subscriber's local filesystem is not visible to tg-if. Files that live
+> tg-if, the send fails with an error explaining the upload contract (the
+> message is retried and then dead-lettered) — the subscriber's local
+> filesystem is not visible to tg-if. Files that live
 > on the subscriber side must be uploaded via `POST /upload/{bot_id}` and
 > referenced as `upl_<hash>`.
 
@@ -399,7 +606,9 @@ Use these via the admin bot:
 
 **Purpose:** Subscribers set media download policies (eager vs lazy caching) per scope.
 
-**Queue:** `media-config` — durable, bound with routing key `"media-config"`
+**Route:** publish to exchange `tg-if.responses` with routing key `media-config`; tg-if consumes from the durable `media-config` queue.
+
+Invalid messages are logged, acked and dropped (an admin notification is sent when configured); they do not go to the dead-letter queue. Rules are applied in arrival order while tg-if is running, and the queue buffers messages while tg-if is down.
 
 ### Message
 
@@ -425,9 +634,11 @@ Precedence: user > chat > global. Last-added rule wins at same scope.
 
 ## 3. `subscriber-commands`
 
-**Purpose:** Subscribers register bot commands for Telegram's bot command menu. Messages are processed once at startup — tg-if merges registrations across all subscribers and calls `set_bot_commands` on the Telegram client.
+**Purpose:** Subscribers register bot commands for Telegram's bot command menu. tg-if merges registrations across subscribers and calls `set_bot_commands` on the affected bot for each accepted request.
 
-**Queue:** `subscriber-commands` — durable, bound with routing key `"subscriber-commands"`
+**Route:** publish to exchange `tg-if.responses` with routing key `subscriber-commands`; tg-if consumes from the durable `subscriber-commands` queue. Messages are processed as they arrive after the consumer starts, not only once at startup, and the queue buffers them while tg-if is down. The registry is in memory: after a tg-if restart, subscribers should re-register their commands so conflicts and the Telegram menu stay accurate.
+
+A message with an invalid envelope is logged, acked and dropped with no response and no dead-letter entry. For a valid envelope targeting an unknown bot, a conflicting command, or a failed `set_bot_commands` call, tg-if replies with `status: "nok"` if `reply_to` was provided.
 
 > **Command naming rules:** Command names may only contain lowercase letters (`a-z`),
 > digits (`0-9`), and underscores (`_`). Hyphens are automatically converted to
