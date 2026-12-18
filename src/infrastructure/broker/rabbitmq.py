@@ -1,11 +1,10 @@
-import structlog
 from typing import Any
-from aio_pika import connect_robust
-from aio_pika import ExchangeType
+
+import structlog
+from aio_pika import ExchangeType, connect_robust
 from aio_pika.abc import AbstractRobustConnection
 
 from infrastructure.config import BrokerConfig
-
 
 logger = structlog.get_logger()
 
@@ -16,26 +15,15 @@ class RabbitMQManager:
         self._connection: AbstractRobustConnection | None = None
         self._channel: Any | None = None
 
-    def _amqp_url(self) -> str:
-        if self._config.user is None:
-            raise ValueError("broker config requires user")
-        if self._config.password is None:
-            raise ValueError("broker config requires password")
-        if self._config.host is None:
-            raise ValueError("broker config requires host")
-        if self._config.port is None:
-            raise ValueError("broker config requires port")
-        if self._config.vhost is None:
-            raise ValueError("broker config requires vhost")
-        return (
-            f"amqp://{self._config.user}:{self._config.password}"
-            f"@{self._config.host}:{self._config.port}"
-            f"{self._config.vhost}"
-        )
-
     async def connect(self) -> None:
         try:
-            self._connection = await connect_robust(self._amqp_url())
+            self._connection = await connect_robust(
+                host=self._config.host,
+                port=self._config.port,
+                login=self._config.user,
+                password=self._config.password,
+                virtualhost=self._config.vhost,
+            )
             self._channel = await self._connection.channel()
             await self._channel.declare_exchange(
                 "tg-if.events",
@@ -71,9 +59,8 @@ class RabbitMQManager:
     async def disconnect(self) -> None:
         if self._connection is not None:
             try:
-                if self._channel is not None:
-                    if hasattr(self._channel, "close"):
-                        await self._channel.close()
+                if self._channel is not None and hasattr(self._channel, "close"):
+                    await self._channel.close()
                 await self._connection.close()
                 logger.info("broker disconnected")
             except Exception:

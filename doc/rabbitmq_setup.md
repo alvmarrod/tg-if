@@ -14,7 +14,7 @@
 | Password | `guest` | `RABBITMQ_PASSWORD` |
 | VHost | `/` | `RABBITMQ_VHOST` |
 
-Connection URL format: `amqp://{user}:{password}@{host}:{port}/{vhost}`
+tg-if passes these values directly to `aio_pika.connect_robust` as explicit `host`, `port`, `login`, `password` and `virtualhost` arguments; it does not build an AMQP URL. Credentials containing characters such as `@`, `:`, `/`, `#`, `?` or `%` are therefore used literally. Set `RABBITMQ_VHOST` to the literal vhost name (for example `/` or `/prod`).
 
 ## Topology
 

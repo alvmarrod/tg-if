@@ -2,6 +2,27 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned Python requirement and CI to Python 3.14, matching the production
+  Docker image.
+
+## [0.13.3] - 2026-12-18
+
+### Fixed
+
+- RabbitMQ connections now pass `host`, `port`, `login`, `password` and
+  `virtualhost` as explicit `aio_pika.connect_robust` arguments instead of
+  interpolating them into an AMQP URL. Passwords or vhosts containing characters
+  such as `@`, `:`, `/`, `#`, `?` or `%` are no longer mangled, which previously
+  caused broker login failures (`ProbableAuthenticationError: ACCESS_REFUSED`).
+- Updated locked `aiohttp`, `multidict`, `msgpack`, `certifi`, `filelock`, `pip`,
+  `urllib3` and `virtualenv` (plus their required transitive updates) to address
+  `pip-audit` advisories.
+- CI dependency audit now exports the frozen lockfile to a real requirements file
+  before running `pip-audit`, instead of passing `-r -`, which resolved to a stray
+  tracked file named `-` in the repository root; that stale file has been removed.
+
 ## [0.13.2] - 2026-09-16
 
 ### Fixed
