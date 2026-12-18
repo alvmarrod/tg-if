@@ -70,7 +70,9 @@ jobs:
       - name: Bandit security scan
         run: uv run bandit -r src/ -x tests/ --severity-level high
       - name: pip-audit dependency vulnerability scan
-        run: uv export --frozen --all-extras --all-groups --format requirements-txt | uv run pip-audit --strict -r -
+        run: |
+          uv export --frozen --all-extras --all-groups --format requirements-txt > /tmp/audit-requirements.txt
+          uv run pip-audit --strict -r /tmp/audit-requirements.txt
 
   badges:
     needs: [lint-typecheck, test, integration]

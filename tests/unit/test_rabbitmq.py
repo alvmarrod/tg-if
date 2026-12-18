@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from infrastructure.config import BrokerConfig
 from infrastructure.broker.rabbitmq import RabbitMQManager
+from infrastructure.config import BrokerConfig
 
 
 @pytest.fixture
@@ -22,41 +22,6 @@ def valid_config() -> BrokerConfig:
 @pytest.fixture
 def manager(valid_config: BrokerConfig) -> RabbitMQManager:
     return RabbitMQManager(valid_config)
-
-
-class TestAmqpUrl:
-    def test_builds_valid_url(self, manager: RabbitMQManager) -> None:
-        url = manager._amqp_url()
-        assert url == "amqp://guest:guest@localhost:5672/"
-
-    def test_default_vhost_slash(self, valid_config: BrokerConfig) -> None:
-        m = RabbitMQManager(valid_config)
-        assert "/" in m._amqp_url()
-
-    def test_requires_user(self, manager: RabbitMQManager) -> None:
-        manager._config.user = None  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="user"):
-            manager._amqp_url()
-
-    def test_requires_password(self, manager: RabbitMQManager) -> None:
-        manager._config.password = None  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="password"):
-            manager._amqp_url()
-
-    def test_requires_host(self, manager: RabbitMQManager) -> None:
-        manager._config.host = None  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="host"):
-            manager._amqp_url()
-
-    def test_requires_port(self, manager: RabbitMQManager) -> None:
-        manager._config.port = None  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="port"):
-            manager._amqp_url()
-
-    def test_requires_vhost(self, manager: RabbitMQManager) -> None:
-        manager._config.vhost = None  # type: ignore[assignment]
-        with pytest.raises(ValueError, match="vhost"):
-            manager._amqp_url()
 
 
 class TestHealth:
@@ -136,6 +101,36 @@ class TestDisconnect:
 
 
 class TestConnect:
+    async def test_connect_passes_credentials_without_url_interpolation(
+        self,
+    ) -> None:
+        config = BrokerConfig(
+            host="shared-rabbitmq",
+            port=5673,
+            user="pispainrabbitmq",
+            password="p@ss:/#?%word",
+            vhost="/prod",
+        )
+        manager = RabbitMQManager(config)
+        mock_conn = AsyncMock()
+        mock_channel = AsyncMock()
+        mock_conn.channel = AsyncMock(return_value=mock_channel)
+        mock_connect = AsyncMock(return_value=mock_conn)
+
+        with patch(
+            "infrastructure.broker.rabbitmq.connect_robust",
+            mock_connect,
+        ):
+            await manager.connect()
+
+        mock_connect.assert_awaited_once_with(
+            host="shared-rabbitmq",
+            port=5673,
+            login="pispainrabbitmq",
+            password="p@ss:/#?%word",
+            virtualhost="/prod",
+        )
+
     async def test_connect_success(
         self, manager: RabbitMQManager, valid_config: BrokerConfig
     ) -> None:
