@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
+## [0.13.4] - 2026-12-18
+
 ### Changed
 
 - Aligned Python requirement and CI to Python 3.14, matching the production
   Docker image.
+
+### Fixed
+
+- `POST /upload/{bot_id}` now reads the multipart file in 64 KiB chunks and
+  rejects uploads as soon as the configured `MAX_UPLOAD_SIZE` is exceeded
+  (HTTP 413), instead of buffering the entire request body in memory first.
 
 ## [0.13.3] - 2026-12-18
 
