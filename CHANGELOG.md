@@ -11,6 +11,12 @@
   interpolating them into an AMQP URL. Passwords or vhosts containing characters
   such as `@`, `:`, `/`, `#`, `?` or `%` are no longer mangled, which previously
   caused broker login failures (`ProbableAuthenticationError: ACCESS_REFUSED`).
+- Updated locked `aiohttp`, `multidict`, `msgpack`, `certifi`, `filelock`, `pip`,
+  `urllib3` and `virtualenv` (plus their required transitive updates) to address
+  `pip-audit` advisories.
+- CI dependency audit now exports the frozen lockfile to a real requirements file
+  before running `pip-audit`, instead of passing `-r -`, which resolved to a stray
+  tracked file named `-` in the repository root; that stale file has been removed.
 
 ## [0.13.2] - 2026-09-16
 
